@@ -1,0 +1,71 @@
+# MIHC Model Configuration
+
+# Dataset Configuration
+dataset:
+  name: "ISPD2015"
+  split_variant: "ISPD2015-B"  # Options: "ISPD2015-B" (balanced), "ISPD2015-F" (full with superblue)
+  data_dir: "./data/ispd2015"
+  train_ratio: 0.7
+  val_ratio: 0.0
+  test_ratio: 0.3
+  num_workers: 4
+  batch_size: 1
+
+# Model Configuration
+model:
+  # General
+  hidden_dim: 128
+  dropout: 0.1
+
+  # Process Module
+  hyperedge_construction:
+    net_based: True
+    spatial_proximity: True
+
+  # Interpretable Subgraph Module
+  bottleneck:
+    enable: True
+    beta: 0.1  # Trade-off parameter for IB loss
+
+  # Multi-View HGNN Module
+  mv_hgnn:
+    num_layers: 4
+    num_attention_heads: 4
+    aggregation: "mean"  # Options: "mean", "sum", "max"
+
+  # Contrastive Learning
+  contrastive:
+    enable: True
+    temperature: 0.07
+
+# Training Configuration
+training:
+  num_epochs: 100
+  learning_rate: 1e-4
+  weight_decay: 1e-5
+  lr_scheduler:
+    enable: True
+    step_size: 30
+    gamma: 0.1
+  early_stopping:
+    enable: True
+    patience: 10
+    min_delta: 0.001
+  checkpoint:
+    save_dir: "./checkpoints"
+    save_best_only: True
+
+# Loss Weights
+loss:
+  supervision: 1.0
+  information_bottleneck: 0.1
+  contrastive: 0.5
+
+# Evaluation Metrics
+evaluation:
+  metrics: ["NMAE", "NRMS", "Pearson", "Spearman", "Kendall"]
+
+# Visualization
+visualization:
+  enable: True
+  save_dir: "./results/visualizations"
