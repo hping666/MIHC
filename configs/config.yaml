@@ -6,8 +6,8 @@ dataset:
   split_variant: "ISPD2015-B"  # Options: "ISPD2015-B" (balanced), "ISPD2015-F" (full with superblue)
   data_dir: "./data/ispd2015"
   train_ratio: 0.7
-  val_ratio: 0.1
-  test_ratio: 0.2
+  val_ratio: 0.0
+  test_ratio: 0.3
   num_workers: 4
   batch_size: 1
 
