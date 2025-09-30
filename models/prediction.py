@@ -52,11 +52,9 @@ class PredictionModule(nn.Module):
         Returns:
             tuple: Cell-based and grid-based congestion predictions
         """
-        # Extract node embeddings
         cell_embeddings = cell_hypergraph['cell'].h
         grid_embeddings = grid_hypergraph['grid'].h
 
-        # Predict congestion
         cell_congestion = self.cell_predictor(cell_embeddings).squeeze(-1)
         grid_congestion = self.grid_predictor(grid_embeddings).squeeze(-1)
 
@@ -70,6 +68,8 @@ class PredictionModule(nn.Module):
 class ContrastiveLoss(nn.Module):
     """
     Contrastive Loss for aligning cell-based and grid-based subgraph embeddings.
+
+    Following paper Equation 14.
 
     Args:
         temperature (float): Temperature parameter
@@ -98,10 +98,10 @@ class ContrastiveLoss(nn.Module):
         batch_size = cell_embeddings.size(0)
         similarity_matrix = torch.matmul(cell_embeddings, grid_embeddings.T) / self.temperature
 
-        # Labels: positive pairs are the diagonal
+        # Labels: positive pairs are on the diagonal
         labels = torch.arange(batch_size, device=similarity_matrix.device)
 
-        # Compute loss (cross-entropy loss)
+        # Compute bidirectional loss
         loss_cell_to_grid = F.cross_entropy(similarity_matrix, labels)
         loss_grid_to_cell = F.cross_entropy(similarity_matrix.T, labels)
 
@@ -115,6 +115,12 @@ class InformationBottleneckLoss(nn.Module):
     """
     Information Bottleneck Loss for subgraph extraction.
 
+    Following paper Equation 7:
+    L_MVIB = -I(H_S^C; H_S^G) + β·D_SKL(p_θ(H_S^C|H^C) || p_γ(H_S^G|H^G))
+
+    The first term maximizes mutual information between cell and grid subgraph structures.
+    The second term regularizes the bottleneck probability distributions.
+
     Args:
         beta (float): Trade-off parameter between compression and relevant information
     """
@@ -123,39 +129,84 @@ class InformationBottleneckLoss(nn.Module):
         super(InformationBottleneckLoss, self).__init__()
         self.beta = beta
 
-    def forward(self, cell_probs, grid_probs, cell_congestion, grid_congestion):
+    def forward(self, cell_probs, grid_probs, cell_subgraph_emb, grid_subgraph_emb):
         """
         Forward pass of the Information Bottleneck Loss.
 
         Args:
             cell_probs (torch.Tensor): Cell node probabilities
             grid_probs (torch.Tensor): Grid node probabilities
-            cell_congestion (torch.Tensor): Cell-based congestion predictions
-            grid_congestion (torch.Tensor): Grid-based congestion predictions
+            cell_subgraph_emb (torch.Tensor): Cell subgraph embeddings [batch_size, hidden_dim]
+            grid_subgraph_emb (torch.Tensor): Grid subgraph embeddings [batch_size, hidden_dim]
 
         Returns:
             torch.Tensor: Information bottleneck loss
         """
-        # Compute KL divergence between cell and grid probabilities
-        # This encourages consistency between cell-based and grid-based bottleneck subgraphs
+        # First term: Mutual information between subgraph embeddings
+        # We want to MAXIMIZE this, so we use negative
+        if cell_subgraph_emb is not None and grid_subgraph_emb is not None:
+            mutual_info = self._estimate_mutual_information(
+                cell_subgraph_emb, grid_subgraph_emb
+            )
+        else:
+            mutual_info = torch.tensor(0.0, device=cell_probs.device)
+
+        # Second term: Symmetrized KL divergence between probability distributions
+        # This encourages consistency between cell and grid bottleneck extractions
         kl_divergence = self._symmetrized_kl_divergence(cell_probs, grid_probs)
 
-        # Compute mutual information between subgraph (bottleneck) and congestion (target)
-        # Higher mutual information means bottleneck captures more relevant information
-        mutual_info_cell = self._estimate_mutual_information(cell_probs, cell_congestion)
-        mutual_info_grid = self._estimate_mutual_information(grid_probs, grid_congestion)
-
-        # Average mutual information
-        mutual_info = (mutual_info_cell + mutual_info_grid) / 2
-
-        # Compute IB loss: minimize KL divergence (compression) and maximize mutual information
-        loss = kl_divergence - self.beta * mutual_info
+        # Compute IB loss (Equation 7)
+        # -I(H_S^C; H_S^G) + β·D_SKL(...)
+        loss = -mutual_info + self.beta * kl_divergence
 
         return loss
+
+    def _estimate_mutual_information(self, emb1, emb2):
+        """
+        Estimate mutual information between two sets of embeddings.
+
+        Uses normalized correlation as a proxy for mutual information.
+        For Gaussian variables, MI = -0.5 * log(1 - ρ²) where ρ is correlation.
+
+        Args:
+            emb1 (torch.Tensor): First embeddings [batch_size, hidden_dim]
+            emb2 (torch.Tensor): Second embeddings [batch_size, hidden_dim]
+
+        Returns:
+            torch.Tensor: Estimated mutual information
+        """
+        # Normalize embeddings
+        emb1 = F.normalize(emb1, dim=1)
+        emb2 = F.normalize(emb2, dim=1)
+
+        # Compute cosine similarity (correlation for normalized vectors)
+        batch_size = emb1.size(0)
+
+        if batch_size > 1:
+            # Compute correlation across the batch
+            emb1_centered = emb1 - emb1.mean(dim=0, keepdim=True)
+            emb2_centered = emb2 - emb2.mean(dim=0, keepdim=True)
+
+            correlation = (emb1_centered * emb2_centered).sum() / (
+                    torch.sqrt((emb1_centered ** 2).sum()) *
+                    torch.sqrt((emb2_centered ** 2).sum()) + 1e-8
+            )
+        else:
+            # For single sample, use cosine similarity
+            correlation = (emb1 * emb2).sum()
+
+        # Convert correlation to mutual information estimate
+        # MI = -0.5 * log(1 - ρ²)
+        correlation = torch.clamp(correlation, -0.99, 0.99)  # Prevent numerical issues
+        mutual_info = -0.5 * torch.log(1 - correlation ** 2 + 1e-8)
+
+        return mutual_info
 
     def _symmetrized_kl_divergence(self, p, q):
         """
         Compute symmetrized KL divergence between two probability distributions.
+
+        D_SKL(p||q) = 0.5 * (KL(p||q) + KL(q||p))
 
         Args:
             p (torch.Tensor): First probability distribution
@@ -164,14 +215,18 @@ class InformationBottleneckLoss(nn.Module):
         Returns:
             torch.Tensor: Symmetrized KL divergence
         """
-        # Normalize probabilities
+        # Normalize to probability distributions
         p = F.softmax(p, dim=0)
         q = F.softmax(q, dim=0)
 
-        # Add small constant to avoid numerical issues
+        # Add small constant for numerical stability
         eps = 1e-8
         p = p + eps
         q = q + eps
+
+        # Re-normalize after adding epsilon
+        p = p / p.sum()
+        q = q / q.sum()
 
         # Compute KL(p||q) and KL(q||p)
         kl_p_q = torch.sum(p * torch.log(p / q))
@@ -179,39 +234,3 @@ class InformationBottleneckLoss(nn.Module):
 
         # Return symmetrized KL divergence
         return (kl_p_q + kl_q_p) / 2
-
-    def _estimate_mutual_information(self, subgraph_probs, congestion):
-        """
-        Estimate mutual information between subgraph probabilities and congestion.
-
-        Args:
-            subgraph_probs (torch.Tensor): Subgraph node probabilities
-            congestion (torch.Tensor): Congestion values
-
-        Returns:
-            torch.Tensor: Estimated mutual information
-        """
-        # Convert probabilities to binary masks based on threshold
-        mask = (subgraph_probs > 0.5).float()
-
-        # Compute correlation between mask and congestion
-        # High correlation indicates high mutual information
-        mask_mean = mask.mean()
-        congestion_mean = congestion.mean()
-
-        mask_centered = mask - mask_mean
-        congestion_centered = congestion - congestion_mean
-
-        covariance = (mask_centered * congestion_centered).mean()
-        mask_var = ((mask - mask_mean) ** 2).mean()
-        congestion_var = ((congestion - congestion_mean) ** 2).mean()
-
-        # Pearson correlation coefficient as a proxy for mutual information
-        eps = 1e-8
-        correlation = covariance / (torch.sqrt(mask_var * congestion_var) + eps)
-
-        # Convert correlation to mutual information estimate
-        # Using the relationship that MI and correlation are related for Gaussian variables
-        mutual_info = -0.5 * torch.log(1 - correlation ** 2 + eps)
-
-        return mutual_info

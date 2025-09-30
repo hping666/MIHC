@@ -10,7 +10,8 @@ class ProcessModule(nn.Module):
     Process Module for MIHC.
 
     This module processes raw multi-view data, including cell-based netlist and
-    grid-based layout, into hypergraphs for subsequent processing.
+    grid-based layout, into hypergraphs with shared net features as the bridge
+    between the two views.
 
     Args:
         cell_feature_dim (int): Dimension of cell node features
@@ -35,11 +36,16 @@ class ProcessModule(nn.Module):
             nn.Linear(hidden_dim, hidden_dim)
         )
 
-        # Net feature initialization
-        self.net_feature_init = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim)
+        # Net feature aggregation from cell view
+        self.cell_to_net_agg = nn.Linear(hidden_dim, hidden_dim)
+
+        # Net feature aggregation from grid view
+        self.grid_to_net_agg = nn.Linear(hidden_dim, hidden_dim)
+
+        # Net fusion transformation (Equation 9 in paper)
+        self.net_fusion = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.ReLU()
         )
 
         self.hidden_dim = hidden_dim
@@ -53,58 +59,94 @@ class ProcessModule(nn.Module):
             grid_hypergraph (HeteroData): Grid-based hypergraph
 
         Returns:
-            tuple: Processed cell-based and grid-based hypergraphs
+            tuple: Processed cell-based and grid-based hypergraphs with shared net features
         """
-        # Process cell hypergraph
+        # Process cell node features
         cell_features = cell_hypergraph['cell'].x
         cell_features = self.cell_feature_transform(cell_features)
         cell_hypergraph['cell'].h = cell_features
 
-        # Process grid hypergraph
+        # Process grid node features
         grid_features = grid_hypergraph['grid'].x
         grid_features = self.grid_feature_transform(grid_features)
         grid_hypergraph['grid'].h = grid_features
 
-        # Initialize net features in cell hypergraph through message passing
-        if 'cell' in cell_hypergraph and 'net' in cell_hypergraph:
-            if hasattr(cell_hypergraph, 'edge_index_dict') and ('cell', 'to', 'net') in cell_hypergraph.edge_index_dict:
-                # Get cell-to-net edges
-                edge_index = cell_hypergraph[('cell', 'to', 'net')].edge_index
+        # Determine number of nets (should be the same in both views)
+        num_nets_cell = cell_hypergraph['net'].num_nodes if 'net' in cell_hypergraph.node_types else 0
+        num_nets_grid = grid_hypergraph['net'].num_nodes if 'net' in grid_hypergraph.node_types else 0
+        num_nets = max(num_nets_cell, num_nets_grid)
 
-                # Message passing from cell to net
-                src_nodes = edge_index[0]
-                dst_nodes = edge_index[1]
-                src_features = cell_features[src_nodes]
+        # Initialize net features from cell view (Equation 8)
+        cell_net_features = self._aggregate_to_nets(
+            cell_hypergraph,
+            'cell',
+            'net',
+            ('cell', 'to', 'net'),
+            cell_features,
+            self.cell_to_net_agg,
+            num_nets
+        )
 
-                # Aggregate cell features to nets using mean aggregation
-                net_features = scatter_mean(src_features, dst_nodes, dim=0, dim_size=cell_hypergraph['net'].x.size(0))
+        # Initialize net features from grid view (Equation 8)
+        grid_net_features = self._aggregate_to_nets(
+            grid_hypergraph,
+            'grid',
+            'net',
+            ('grid', 'to', 'net'),
+            grid_features,
+            self.grid_to_net_agg,
+            num_nets
+        )
 
-                # Initialize net features
-                cell_hypergraph['net'].h = self.net_feature_init(net_features)
-            else:
-                # If no edges exist, initialize with zeros
-                cell_hypergraph['net'].h = torch.zeros(cell_hypergraph['net'].x.size(0), self.hidden_dim,
-                                                       device=cell_features.device)
+        # Fuse net features from both views (Equation 9)
+        # This is the key "net-based bridging" mechanism
+        fused_net_features = torch.cat([cell_net_features, grid_net_features], dim=1)
+        fused_net_features = self.net_fusion(fused_net_features)
 
-        # Initialize net features in grid hypergraph through message passing
-        if 'grid' in grid_hypergraph and 'net' in grid_hypergraph:
-            if hasattr(grid_hypergraph, 'edge_index_dict') and ('grid', 'to', 'net') in grid_hypergraph.edge_index_dict:
-                # Get grid-to-net edges
-                edge_index = grid_hypergraph[('grid', 'to', 'net')].edge_index
-
-                # Message passing from grid to net
-                src_nodes = edge_index[0]
-                dst_nodes = edge_index[1]
-                src_features = grid_features[src_nodes]
-
-                # Aggregate grid features to nets using mean aggregation
-                net_features = scatter_mean(src_features, dst_nodes, dim=0, dim_size=grid_hypergraph['net'].x.size(0))
-
-                # Initialize net features
-                grid_hypergraph['net'].h = self.net_feature_init(net_features)
-            else:
-                # If no edges exist, initialize with zeros
-                grid_hypergraph['net'].h = torch.zeros(grid_hypergraph['net'].x.size(0), self.hidden_dim,
-                                                       device=grid_features.device)
+        # Assign the SAME fused net features to both hypergraphs
+        # This creates the bridge between cell and grid views
+        cell_hypergraph['net'].h = fused_net_features
+        grid_hypergraph['net'].h = fused_net_features
 
         return cell_hypergraph, grid_hypergraph
+
+    def _aggregate_to_nets(self, hypergraph, src_type, dst_type, edge_type,
+                           src_features, transform_fn, num_nets):
+        """
+        Aggregate node features to net features through message passing.
+
+        Args:
+            hypergraph (HeteroData): Input hypergraph
+            src_type (str): Source node type
+            dst_type (str): Destination node type
+            edge_type (tuple): Edge type
+            src_features (torch.Tensor): Source node features
+            transform_fn (nn.Module): Transformation function
+            num_nets (int): Number of nets
+
+        Returns:
+            torch.Tensor: Aggregated net features
+        """
+        if edge_type in hypergraph.edge_types:
+            edge_index = hypergraph[edge_type].edge_index
+
+            # Apply transformation to source features
+            transformed_features = transform_fn(src_features)
+
+            # Message passing from source to destination
+            src_nodes = edge_index[0]
+            dst_nodes = edge_index[1]
+            src_node_features = transformed_features[src_nodes]
+
+            # Aggregate using mean
+            net_features = scatter_mean(
+                src_node_features,
+                dst_nodes,
+                dim=0,
+                dim_size=num_nets
+            )
+
+            return net_features
+        else:
+            # If no edges exist, return zeros
+            return torch.zeros(num_nets, self.hidden_dim, device=src_features.device)

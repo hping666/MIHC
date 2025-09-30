@@ -14,9 +14,9 @@ class MIHC(nn.Module):
     for Chip Congestion Prediction.
 
     This is the main model that combines all modules:
-    1. Process Module: Converts raw data into hypergraphs
+    1. Process Module: Converts raw data into hypergraphs with shared net features
     2. Interpretable Subgraph Module: Extracts critical bottleneck subgraphs
-    3. Multi-View HGNN: Fuses information from both views
+    3. Multi-View HGNN: Fuses information from both views through message passing
     4. Prediction Module: Maps node embeddings to congestion predictions
 
     Args:
@@ -81,8 +81,10 @@ class MIHC(nn.Module):
         Returns:
             dict: Dictionary containing predictions and intermediate results
         """
-        # Process Module: Convert raw data into hypergraphs
-        cell_hypergraph, grid_hypergraph = self.process_module(cell_hypergraph, grid_hypergraph)
+        # Process Module: Initialize hypergraphs with shared net features
+        cell_hypergraph, grid_hypergraph = self.process_module(
+            cell_hypergraph, grid_hypergraph
+        )
 
         # Interpretable Subgraph Module: Extract bottleneck subgraphs
         (augmented_cell_hypergraph,
@@ -129,9 +131,9 @@ class MIHC(nn.Module):
             targets (dict): Dictionary containing ground truth targets
 
         Returns:
-            tuple: Total loss and individual loss components
+            dict: Dictionary containing total loss and individual loss components
         """
-        # Get predictions
+        # Extract predictions
         cell_congestion = predictions['cell_congestion']
         grid_congestion = predictions['grid_congestion']
         cell_probs = predictions['cell_probs']
@@ -139,30 +141,31 @@ class MIHC(nn.Module):
         cell_subgraph_embedding = predictions['cell_subgraph_embedding']
         grid_subgraph_embedding = predictions['grid_subgraph_embedding']
 
-        # Get targets
+        # Extract targets
         cell_congestion_target = targets['cell_congestion']
         grid_congestion_target = targets['grid_congestion']
 
-        # Compute supervised loss (Mean Squared Error)
+        # Compute supervised loss (Equation 2)
         cell_sup_loss = F.mse_loss(cell_congestion, cell_congestion_target)
         grid_sup_loss = F.mse_loss(grid_congestion, grid_congestion_target)
         supervision_loss = cell_sup_loss + grid_sup_loss
 
-        # Compute information bottleneck loss if enabled
-        if self.bottleneck_enable and cell_probs is not None and grid_probs is not None:
+        # Compute information bottleneck loss (Equation 7)
+        if (self.bottleneck_enable and cell_probs is not None and grid_probs is not None and
+            cell_subgraph_embedding is not None and grid_subgraph_embedding is not None):
             ib_loss = self.ib_loss(
                 cell_probs,
                 grid_probs,
-                cell_congestion,
-                grid_congestion
+                cell_subgraph_embedding,
+                grid_subgraph_embedding
             )
         else:
             ib_loss = torch.tensor(0.0, device=cell_congestion.device)
 
-        # Compute contrastive loss if subgraph embeddings are available
+        # Compute contrastive loss (Equation 14)
         if (cell_subgraph_embedding is not None and
-                grid_subgraph_embedding is not None and
-                cell_subgraph_embedding.size(0) > 1):  # Need at least 2 samples for contrastive learning
+            grid_subgraph_embedding is not None and
+            cell_subgraph_embedding.size(0) > 1):  # Need at least 2 samples
 
             contrastive_loss = self.contrastive_loss(
                 cell_subgraph_embedding,
@@ -171,7 +174,7 @@ class MIHC(nn.Module):
         else:
             contrastive_loss = torch.tensor(0.0, device=cell_congestion.device)
 
-        # Compute total loss
+        # Compute total loss (Equation 15)
         total_loss = supervision_loss + ib_loss + contrastive_loss
 
         return {
