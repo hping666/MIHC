@@ -11,7 +11,7 @@ class SubgraphExtractor(nn.Module):
     Subgraph Extractor for Information Bottleneck.
 
     This module extracts critical bottleneck subgraphs that are highly correlated
-    with circuit congestion.
+    with circuit congestion using hypergraph neural networks.
 
     Args:
         hidden_dim (int): Dimension of hidden features
@@ -28,10 +28,10 @@ class SubgraphExtractor(nn.Module):
                 HeteroConv({
                     ('cell', 'to', 'net'): GCNConv(hidden_dim, hidden_dim),
                     ('net', 'to', 'cell'): GCNConv(hidden_dim, hidden_dim)
-                })
+                }, aggr='mean')
             )
 
-        # Node importance prediction
+        # Node importance prediction (outputs probability for each node)
         self.node_importance = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(),
@@ -51,33 +51,35 @@ class SubgraphExtractor(nn.Module):
             tuple: Bottleneck subgraphs for cell-based and grid-based views and
                   node probabilities
         """
-        # Get initial node features
+        # Prepare node features dictionary
         x_dict = {
             'cell': cell_hypergraph['cell'].h,
             'net': cell_hypergraph['net'].h
         }
 
-        edge_index_dict = {
-            ('cell', 'to', 'net'): cell_hypergraph[('cell', 'to', 'net')].edge_index,
-            ('net', 'to', 'cell'): cell_hypergraph[('net', 'to', 'cell')].edge_index
-        }
+        # Prepare edge index dictionary, ensuring bidirectional edges
+        edge_index_dict = {}
+        if ('cell', 'to', 'net') in cell_hypergraph.edge_types:
+            edge_index_dict[('cell', 'to', 'net')] = cell_hypergraph[('cell', 'to', 'net')].edge_index
+        if ('net', 'to', 'cell') in cell_hypergraph.edge_types:
+            edge_index_dict[('net', 'to', 'cell')] = cell_hypergraph[('net', 'to', 'cell')].edge_index
 
         # Apply GNN layers to extract node embeddings
         for layer in self.gnn_layers:
-            x_dict = layer(x_dict, edge_index_dict)
+            x_dict_new = layer(x_dict, edge_index_dict)
             # Apply non-linearity
-            for node_type in x_dict:
-                x_dict[node_type] = F.relu(x_dict[node_type])
+            for node_type in x_dict_new:
+                x_dict[node_type] = F.relu(x_dict_new[node_type])
 
         # Compute node importance probabilities for cell nodes
         cell_node_probs = self.node_importance(x_dict['cell']).squeeze(-1)
 
-        # Map cell probabilities to grid nodes
+        # Map cell probabilities to grid nodes through shared nets
         grid_node_probs = self._map_cell_to_grid_probs(
             cell_node_probs, cell_hypergraph, grid_hypergraph
         )
 
-        # Create bottleneck subgraphs with weighted features
+        # Create bottleneck subgraphs
         cell_bottleneck = self._create_bottleneck_subgraph(
             cell_hypergraph, 'cell', cell_node_probs
         )
@@ -92,6 +94,9 @@ class SubgraphExtractor(nn.Module):
         """
         Map cell node probabilities to grid nodes through shared nets.
 
+        Following paper: p*[v^G] = max_{v^C ∈ N(v^G)} p[v^C]
+        Maps through the path: cell → net → grid using max aggregation.
+
         Args:
             cell_probs (torch.Tensor): Cell node probabilities
             cell_hypergraph (HeteroData): Cell-based hypergraph
@@ -100,41 +105,47 @@ class SubgraphExtractor(nn.Module):
         Returns:
             torch.Tensor: Grid node probabilities
         """
-        # First map cell probabilities to nets
-        if ('cell', 'to', 'net') in cell_hypergraph.edge_index_dict:
+        # First hop: map cell probabilities to nets using max aggregation
+        if ('cell', 'to', 'net') in cell_hypergraph.edge_types:
             cell_to_net_edge_index = cell_hypergraph[('cell', 'to', 'net')].edge_index
-
-            # Get source nodes (cells) and target nodes (nets)
             src_nodes = cell_to_net_edge_index[0]
             dst_nodes = cell_to_net_edge_index[1]
-
-            # Get probabilities of source nodes
             src_probs = cell_probs[src_nodes]
 
-            # Aggregate to nets using max aggregation
-            net_probs, _ = scatter_max(src_probs, dst_nodes, dim=0, dim_size=cell_hypergraph['net'].num_nodes)
+            # Max aggregation to nets
+            net_probs, _ = scatter_max(
+                src_probs,
+                dst_nodes,
+                dim=0,
+                dim_size=cell_hypergraph['net'].num_nodes
+            )
         else:
-            # If no edges exist, assign zero probability to all nets
-            net_probs = torch.zeros(cell_hypergraph['net'].num_nodes, device=cell_probs.device)
+            net_probs = torch.zeros(
+                cell_hypergraph['net'].num_nodes,
+                device=cell_probs.device
+            )
 
-        # Then map net probabilities to grids
-        if ('net', 'to', 'grid') in grid_hypergraph.edge_index_dict:
+        # Second hop: map net probabilities to grids using max aggregation
+        if ('net', 'to', 'grid') in grid_hypergraph.edge_types:
             net_to_grid_edge_index = grid_hypergraph[('net', 'to', 'grid')].edge_index
-
-            # Get source nodes (nets) and target nodes (grids)
             src_nodes = net_to_grid_edge_index[0]
             dst_nodes = net_to_grid_edge_index[1]
-
-            # Get probabilities of source nodes
             src_probs = net_probs[src_nodes]
 
-            # Aggregate to grids using max aggregation
-            grid_probs, _ = scatter_max(src_probs, dst_nodes, dim=0, dim_size=grid_hypergraph['grid'].num_nodes)
+            # Max aggregation to grids
+            grid_probs, _ = scatter_max(
+                src_probs,
+                dst_nodes,
+                dim=0,
+                dim_size=grid_hypergraph['grid'].num_nodes
+            )
         else:
-            # If no edges exist, assign zero probability to all grids
-            grid_probs = torch.zeros(grid_hypergraph['grid'].num_nodes, device=cell_probs.device)
+            grid_probs = torch.zeros(
+                grid_hypergraph['grid'].num_nodes,
+                device=cell_probs.device
+            )
 
-        # Replace NaN values (from scatter_max with empty groups) with zeros
+        # Replace NaN values with zeros
         grid_probs = torch.nan_to_num(grid_probs, nan=0.0)
 
         return grid_probs
@@ -142,6 +153,8 @@ class SubgraphExtractor(nn.Module):
     def _create_bottleneck_subgraph(self, original_graph, node_type, node_probs):
         """
         Create a bottleneck subgraph from the original hypergraph.
+
+        Following paper Equation 5: H_S = (M, X_S) = (M, X ⊙ p)
 
         Args:
             original_graph (HeteroData): Original hypergraph
@@ -151,12 +164,15 @@ class SubgraphExtractor(nn.Module):
         Returns:
             HeteroData: Bottleneck subgraph
         """
-        # Create a new HeteroData for the bottleneck subgraph
         bottleneck = HeteroData()
 
-        # Copy node features and multiply by node probabilities
+        # Store original features
         bottleneck[node_type].h = original_graph[node_type].h.clone()
+
+        # Create bottleneck features by element-wise multiplication with probabilities
         bottleneck[node_type].h_bottleneck = original_graph[node_type].h * node_probs.unsqueeze(1)
+
+        # Store probabilities for later use
         bottleneck[node_type].prob = node_probs
 
         # Copy other node types and their features
@@ -192,7 +208,7 @@ class InterpretableSubgraphModule(nn.Module):
         # Subgraph extractor
         self.subgraph_extractor = SubgraphExtractor(hidden_dim)
 
-        # Feature reweighting for augmentation
+        # Feature reweighting for augmentation (Equation 6 in paper)
         self.cell_reweight = nn.Sequential(
             nn.Linear(hidden_dim * 2, hidden_dim),
             nn.Sigmoid()
@@ -215,7 +231,7 @@ class InterpretableSubgraphModule(nn.Module):
             tuple: Augmented hypergraphs, bottleneck subgraphs, and node probabilities
         """
         if not self.bottleneck_enable:
-            # If bottleneck is disabled, return the original hypergraphs
+            # If bottleneck is disabled, return original hypergraphs
             return (
                 cell_hypergraph,
                 grid_hypergraph,
@@ -230,7 +246,7 @@ class InterpretableSubgraphModule(nn.Module):
             cell_hypergraph, grid_hypergraph
         )
 
-        # Augment cell hypergraph with bottleneck information
+        # Augment hypergraphs with bottleneck information (Equation 6)
         augmented_cell_hypergraph = self._augment_hypergraph(
             cell_hypergraph,
             cell_bottleneck,
@@ -238,7 +254,6 @@ class InterpretableSubgraphModule(nn.Module):
             self.cell_reweight
         )
 
-        # Augment grid hypergraph with bottleneck information
         augmented_grid_hypergraph = self._augment_hypergraph(
             grid_hypergraph,
             grid_bottleneck,
@@ -259,6 +274,8 @@ class InterpretableSubgraphModule(nn.Module):
         """
         Augment hypergraph with bottleneck information.
 
+        Following paper Equation 6: H = (M, X · (1 + σ(W[X||X_S])))
+
         Args:
             original (HeteroData): Original hypergraph
             bottleneck (HeteroData): Bottleneck subgraph
@@ -268,10 +285,9 @@ class InterpretableSubgraphModule(nn.Module):
         Returns:
             HeteroData: Augmented hypergraph
         """
-        # Create a new HeteroData for the augmented hypergraph
         augmented = HeteroData()
 
-        # Copy all node features and edge structure from the original graph
+        # Copy all node features and edge structure
         for n_type in original.node_types:
             augmented[n_type].h = original[n_type].h.clone()
 
@@ -283,10 +299,10 @@ class InterpretableSubgraphModule(nn.Module):
         bottleneck_features = bottleneck[node_type].h_bottleneck
         concat_features = torch.cat([original_features, bottleneck_features], dim=1)
 
-        # Compute reweighting factors
+        # Compute reweighting factors using sigmoid
         reweight_factors = reweight_mlp(concat_features)
 
-        # Apply reweighting
+        # Apply augmentation with residual connection
         augmented[node_type].h = original_features * (1 + reweight_factors)
 
         return augmented
