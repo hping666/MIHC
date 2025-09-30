@@ -43,31 +43,6 @@ To validate the interpretability of the Information Bottleneck subgraph in our M
 
 To validate the interpretability of the IB bottleneck subgraph in our MIHC model, we selected heat maps from the mgc_superblue16_a design placement data, showing the ground truth label, our model's bottleneck subgraph, our model's prediction results, and the baseline Lay-Net model for comparison. As demonstrated, our model's prediction more closely resembles the ground truth compared to Lay-Net, proving our model's superior performance. Additionally, the bottleneck subgraph heat map indicates that our IB bottleneck subgraph can be extracted to reveal regions relevant to the final prediction results. While node-level predictions identify congestion points, our Information Bottleneck identifies the critical local structures that cause these anomalies, revealing the structural patterns that contribute to surrounding node congestion rather than just detecting generic anomalies.
 
-## Installation
-```bash
-# Clone the repository
-git clone https://github.com/yourusername/MIHC.git
-cd MIHC
-# Create and activate a virtual environment (optional but recommended)
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-# Install dependencies
-pip install -r requirements.txt
-
-## Installation
-
-```bash
-# Clone the repository
-git clone https://github.com/yourusername/MIHC.git
-cd MIHC
-
-# Create and activate a virtual environment (optional but recommended)
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-
-# Install dependencies
-pip install -r requirements.txt
-```
 
 ## Usage
 
@@ -80,7 +55,7 @@ python train.py --config configs/config.yaml
 ### Testing
 
 ```bash
-python test.py --config configs/config.yaml --checkpoint path/to/checkpoint.pth
+python test.py --config configs/config.yaml 
 ```
 
 ### Configuration
@@ -89,4 +64,5 @@ Adjust the parameters in `configs/config.yaml` to customize:
 - Model architecture (hidden dimensions, number of layers, etc.)
 - Training parameters (learning rate, batch size, etc.)
 - Dataset settings
+
 
